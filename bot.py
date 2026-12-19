@@ -62,31 +62,62 @@ try:
 except Exception as exc:
     print(f"[ffmpeg] Не удалось определить версию: {exc}")
 
-YTDL_OPTIONS: dict = {
-    "format": "bestaudio/best*/best",
-    "noplaylist": True,
-    "quiet": True,
-    "no_warnings": True,
-    "default_search": "ytsearch",
-    "extractor_retries": 3,
-    "retries": 3,
-    "fragment_retries": 3,
-    "ffmpeg_location": FFMPEG_EXECUTABLE,
-    "js_runtimes": {"deno": {}},
-}
+def _resolve_cookies_file() -> Path | None:
+    """Ищет cookies.txt: сначала файл рядом с bot.py, затем переменная окружения YTDL_COOKIES.
+
+    YTDL_COOKIES может содержать содержимое cookies.txt как есть или в base64 —
+    это удобно для хостингов, где файлы задаются через переменные окружения.
+    """
+    local = BASE_DIR / "cookies.txt"
+    if local.exists() and local.is_file() and local.stat().st_size > 0:
+        return local
+    raw = os.getenv("YTDL_COOKIES", "").strip()
+    if not raw:
+        return None
+    import base64
+    try:
+        if "	" not in raw and "Netscape" not in raw:
+            raw = base64.b64decode(raw).decode("utf-8")
+    except Exception as exc:
+        print(f"[yt-dlp] Не удалось декодировать YTDL_COOKIES из base64: {exc}")
+        return None
+    if not raw.strip():
+        return None
+    target = DATA_DIR / "cookies.txt"
+    try:
+        target.write_text(raw, encoding="utf-8")
+        return target
+    except Exception as exc:
+        print(f"[yt-dlp] Не удалось записать cookies из YTDL_COOKIES: {exc}")
+        return None
+
+COOKIES_FILE = _resolve_cookies_file()
+if COOKIES_FILE is not None:
+    print(f"[yt-dlp] Используется cookies.txt: {COOKIES_FILE} ({COOKIES_FILE.stat().st_size} байт)")
+else:
+    print("[yt-dlp] ВНИМАНИЕ: cookies.txt не найден и YTDL_COOKIES не задан — YouTube может требовать вход")
+
+def _yt_dlp_base_options() -> dict:
+    opts = {
+        "format": "bestaudio/best*/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "extractor_retries": 3,
+        "retries": 3,
+        "fragment_retries": 3,
+        "ffmpeg_location": FFMPEG_EXECUTABLE,
+        "js_runtimes": {"deno": {}},
+    }
+    if COOKIES_FILE is not None:
+        opts["cookiefile"] = str(COOKIES_FILE)
+    return opts
+
+YTDL_OPTIONS: dict = _yt_dlp_base_options()
+YTDL_OPTIONS["default_search"] = "ytsearch"
 ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
-sc_options = {
-    "format": "bestaudio/best*/best",
-    "noplaylist": True,
-    "quiet": True,
-    "no_warnings": True,
-    "default_search": "scsearch",
-    "extractor_retries": 3,
-    "retries": 3,
-    "fragment_retries": 3,
-    "ffmpeg_location": FFMPEG_EXECUTABLE,
-    "js_runtimes": {"deno": {}},
-}
+sc_options = _yt_dlp_base_options()
+sc_options["default_search"] = "scsearch"
 sc_ytdl = yt_dlp.YoutubeDL(sc_options)
 
 def load_token() -> str:
