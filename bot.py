@@ -784,6 +784,30 @@ def _extract_from_extractor(extractor: yt_dlp.YoutubeDL, search_query: str) -> d
         return entries[0]
     return data
 
+# Клиенты YouTube, которые обходят проверку "Sign in to confirm you're not a bot"
+# на IP дата-центров, где основной клиент блокируется даже с cookies.
+YOUTUBE_ALT_CLIENTS = ["android_vr", "tv_simply", "web_embedded"]
+
+def _extract_youtube(query: str) -> dict:
+    """Извлекает YouTube-данные; при блокировке 'not a bot' перебирает альтернативные player_client."""
+    try:
+        return _extract_from_extractor(ytdl, query)
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "not a bot" not in msg and "sign in" not in msg:
+            raise
+        last_exc: Exception = exc
+        for client in YOUTUBE_ALT_CLIENTS:
+            opts = _yt_dlp_base_options()
+            opts["default_search"] = "ytsearch"
+            opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+            try:
+                return _extract_from_extractor(yt_dlp.YoutubeDL(opts), query)
+            except Exception as exc2:
+                last_exc = exc2
+                continue
+        raise last_exc
+
 def _extract_soundcloud_fallback(query: str, search_query: str) -> dict | None:
     sc_q = _lookup_yt_title_fallback(query) or re.sub(r"^(ytsearch|scsearch):", "", search_query).strip()
     if not sc_q:
@@ -819,7 +843,7 @@ async def fetch_track(query: str, requested_by: str, loop: asyncio.AbstractEvent
     elif not is_url and not resolved.startswith(("ytsearch:", "scsearch:")):
         try:
             data = await loop.run_in_executor(
-                None, lambda: _extract_from_extractor(ytdl, f"ytsearch:{resolved}")
+                None, lambda: _extract_youtube(f"ytsearch:{resolved}")
             )
         except Exception as exc:
             original_error = exc
@@ -834,25 +858,24 @@ async def fetch_track(query: str, requested_by: str, loop: asyncio.AbstractEvent
     # Ссылки YouTube остаются поддерживаемыми; если YouTube отклонит запрос,
     # ниже будет выполнен поиск этого трека в SoundCloud.
     else:
-        extractor = sc_ytdl if resolved.startswith("scsearch:") else ytdl
-        try:
-            data = await loop.run_in_executor(
-                None, lambda: _extract_from_extractor(extractor, resolved)
-            )
-        except Exception as exc:
-            original_error = exc
+        if resolved.startswith("scsearch:"):
+            data = await loop.run_in_executor(None, lambda: _extract_from_extractor(sc_ytdl, resolved))
+        else:
+            data = await loop.run_in_executor(None, lambda: _extract_youtube(resolved))
 
     # Ссылки на любой сайт, который не умеет yt-dlp: пробуем поиск по названию трека.
     if data is None and is_url and not resolved.startswith(("scsearch:", "ytsearch:")):
         fallback_query = _lookup_title_fallback(resolved) or _search_text_from_url(resolved)
         if fallback_query:
-            for prefix, extractor in (("ytsearch:", ytdl), ("scsearch:", sc_ytdl)):
+            try:
+                data = await loop.run_in_executor(None, lambda: _extract_youtube(f"ytsearch:{fallback_query}"))
+            except Exception as exc:
+                original_error = original_error or exc
+            if data is None:
                 try:
                     data = await loop.run_in_executor(
-                        None, lambda p=prefix, e=extractor, q=fallback_query: _extract_from_extractor(e, f"{p}{q}")
+                        None, lambda: _extract_from_extractor(sc_ytdl, f"scsearch:{fallback_query}")
                     )
-                    if data:
-                        break
                 except Exception as exc:
                     original_error = original_error or exc
 
