@@ -1,0 +1,15 @@
+# Секреты — никогда не загружать в GitHub
+.env
+token.txt
+cookies.txt
+
+# Runtime data
+data/
+saved_tracks.json
+player_config.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
