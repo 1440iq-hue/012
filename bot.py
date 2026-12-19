@@ -128,6 +128,26 @@ def _lookup_yt_title_fallback(url: str) -> str | None:
     except Exception:
         return None
 
+
+def _lookup_title_fallback(url: str) -> str | None:
+    """oEmbed-название трека: работает и для YouTube, и для SoundCloud, без yt-dlp."""
+    if not url.startswith(("http://", "https://")):
+        return None
+    for api in (
+        "https://www.youtube.com/oembed?url=",
+        "https://soundcloud.com/oembed?url=",
+    ):
+        try:
+            req = urllib.request.Request(api + urllib.parse.quote(url, safe=""), headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                d = json.loads(resp.read().decode("utf-8"))
+                t, a = (d.get("title") or "").strip(), (d.get("author_name") or "").strip()
+                if t:
+                    return f"{t} {a}".strip()
+        except Exception:
+            continue
+    return None
+
 def format_clock(seconds: int | float | None) -> str:
     if seconds is None:
         return "--:--"
@@ -343,14 +363,22 @@ class GuildMusicPlayer:
             return self.build_embed(self.guild_id, user_id, status_note, banner.name), discord.File(str(banner), filename=banner.name)
         return self.build_embed(self.guild_id, user_id, status_note, None), None
 
-    async def refresh_panel(self, status_note: str | None = None, user_id: int | None = None) -> None:
-        if self.panel_message is None:
-            return
+    async def refresh_panel(self, status_note: str | None = None, user_id: int | None = None, channel: discord.abc.Messageable | None = None) -> None:
         embed, file = self._build_panel_payload(user_id=user_id, status_note=status_note)
+        target = channel or getattr(self.panel_message, "channel", None)
+        # Панель удалена вручную или сообщение недоступно — создаём новую вместо тихого выхода.
+        if self.panel_message is not None and target is not None:
+            try:
+                await self.panel_message.edit(embed=embed, attachments=[file] if file else [], view=PlayerMainView(self))
+                return
+            except discord.HTTPException:
+                self.panel_message = None
+        if target is None:
+            return
         try:
-            await self.panel_message.edit(embed=embed, attachments=[file] if file else [], view=PlayerMainView(self))
-        except discord.HTTPException:
-            pass
+            self.panel_message = await target.send(embed=embed, file=file, view=PlayerMainView(self))
+        except discord.HTTPException as exc:
+            print(f"[Guild {self.guild_id}] Не удалось создать панель: {exc}")
 
     def _ensure_ticker(self) -> None:
         if self._ticker_task is None or self._ticker_task.done():
@@ -361,7 +389,7 @@ class GuildMusicPlayer:
             while True:
                 await asyncio.sleep(5)
                 vc = self.voice_client
-                if self.panel_message is None or self.current is None or vc is None or not vc.is_connected():
+                if self.current is None or vc is None or not vc.is_connected():
                     break
                 if vc.is_playing():
                     await self.refresh_panel()
@@ -783,8 +811,22 @@ async def fetch_track(query: str, requested_by: str, loop: asyncio.AbstractEvent
         except Exception as exc:
             original_error = exc
 
+    # Ссылки на любой сайт, который не умеет yt-dlp: пробуем поиск по названию трека.
+    if data is None and is_url and not resolved.startswith(("scsearch:", "ytsearch:")):
+        fallback_query = _lookup_title_fallback(resolved) or _search_text_from_url(resolved)
+        if fallback_query:
+            for prefix, extractor in (("ytsearch:", ytdl), ("scsearch:", sc_ytdl)):
+                try:
+                    data = await loop.run_in_executor(
+                        None, lambda p=prefix, e=extractor, q=fallback_query: _extract_from_extractor(e, f"{p}{q}")
+                    )
+                    if data:
+                        break
+                except Exception as exc:
+                    original_error = original_error or exc
+
     if data is None and (is_url or resolved.startswith("ytsearch:")):
-        fallback_query = _lookup_yt_title_fallback(resolved) if is_url else re.sub(
+        fallback_query = _lookup_title_fallback(resolved) if is_url else re.sub(
             r"^ytsearch:", "", resolved
         ).strip()
         fallback_query = fallback_query or (_search_text_from_url(resolved) if is_url else "")
@@ -887,7 +929,20 @@ async def enqueue_and_start(guild: discord.Guild, channel_for_panel: discord.abc
         return err or "Не удалось подключиться к голосовому каналу."
     track = await fetch_track(query, requested_by=member.display_name, loop=bot.loop)
     player.queue.append(track)
-    need_new = player.panel_message is None or getattr(player.panel_message.channel, "id", None) != getattr(channel_for_panel, "id", None) or get_banner_path(guild.id) is not None
+    panel_channel = getattr(player.panel_message, "channel", None) if player.panel_message is not None else None
+    if panel_channel is not None:
+        try:
+            await player.panel_message.fetch()
+        except discord.HTTPException:
+            # Сообщение удалено — сбрасываем ссылку, чтобы панель создана заново.
+            player.panel_message = None
+            panel_channel = None
+    need_new = (
+        player.panel_message is None
+        or panel_channel is None
+        or getattr(panel_channel, "id", None) != getattr(channel_for_panel, "id", None)
+        or get_banner_path(guild.id) is not None
+    )
     if need_new:
         await send_fresh_panel(player, channel_for_panel, user_id=member.id, status_note=f"Добавлено: {track.title}")
     else:
