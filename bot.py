@@ -119,6 +119,12 @@ ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
 sc_options = _yt_dlp_base_options()
 sc_options["default_search"] = "scsearch"
 sc_ytdl = yt_dlp.YoutubeDL(sc_options)
+# Отдельный экземпляр для поиска: ignoreerrors позволяет пропускать DRM-треки
+# и брать следующий результат, а не падать на первом же.
+sc_search_options = _yt_dlp_base_options()
+sc_search_options["default_search"] = "scsearch"
+sc_search_options["ignoreerrors"] = True
+sc_search_ytdl = yt_dlp.YoutubeDL(sc_search_options)
 
 def load_token() -> str:
     for env_name in ("BOT_TOKEN", "DISCORD_TOKEN", "TOKEN"):
@@ -147,37 +153,45 @@ def resolve_spotify_query(query: str) -> str:
     m = re.search(r"/track/([A-Za-z0-9]+)", track_url)
     return f"spotify track {m.group(1)}" if m else cleaned
 
-def _lookup_yt_title_fallback(url: str) -> str | None:
-    if "youtube.com" not in url and "youtu.be" not in url:
-        return None
-    try:
-        req = urllib.request.Request("https://www.youtube.com/oembed?url=" + urllib.parse.quote(url, safe=""), headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            d = json.loads(resp.read().decode("utf-8"))
-            t, a = (d.get("title") or "").strip(), (d.get("author_name") or "").strip()
-            return f"{t} {a}" if (t and a) else (t or None)
-    except Exception:
-        return None
-
-
-def _lookup_title_fallback(url: str) -> str | None:
-    """oEmbed-название трека: работает и для YouTube, и для SoundCloud, без yt-dlp."""
+def _lookup_oembed(url: str) -> tuple[str, str] | None:
+    """Возвращает (название, автор) через oEmbed YouTube/SoundCloud, без yt-dlp."""
     if not url.startswith(("http://", "https://")):
         return None
-    for api in (
-        "https://www.youtube.com/oembed?url=",
-        "https://soundcloud.com/oembed?url=",
-    ):
+    apis: list[str] = []
+    if "youtube.com" in url or "youtu.be" in url:
+        apis.append("https://www.youtube.com/oembed?url=")
+    if "soundcloud.com" in url or "snd.sc" in url:
+        apis.append("https://soundcloud.com/oembed?url=")
+    if not apis:
+        apis = ["https://www.youtube.com/oembed?url=", "https://soundcloud.com/oembed?url="]
+    for api in apis:
         try:
             req = urllib.request.Request(api + urllib.parse.quote(url, safe=""), headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=6) as resp:
                 d = json.loads(resp.read().decode("utf-8"))
                 t, a = (d.get("title") or "").strip(), (d.get("author_name") or "").strip()
                 if t:
-                    return f"{t} {a}".strip()
+                    return t, a
         except Exception:
             continue
     return None
+
+def _lookup_yt_title_fallback(url: str) -> str | None:
+    if "youtube.com" not in url and "youtu.be" not in url:
+        return None
+    meta = _lookup_oembed(url)
+    if not meta:
+        return None
+    t, a = meta
+    return f"{t} {a}" if (t and a) else (t or None)
+
+def _lookup_title_fallback(url: str) -> str | None:
+    """oEmbed-название трека: работает и для YouTube, и для SoundCloud, без yt-dlp."""
+    meta = _lookup_oembed(url)
+    if not meta:
+        return None
+    t, a = meta
+    return f"{t} {a}".strip() or None
 
 def format_clock(seconds: int | float | None) -> str:
     if seconds is None:
@@ -788,34 +802,280 @@ def _extract_from_extractor(extractor: yt_dlp.YoutubeDL, search_query: str) -> d
 # на IP дата-центров, где основной клиент блокируется даже с cookies.
 YOUTUBE_ALT_CLIENTS = ["android_vr", "tv_simply", "web_embedded"]
 
+# Публичные Invidious-инстансы: отдают прямые ссылки на аудио YouTube со своих IP,
+# поэтому работают, когда YouTube блокирует IP хостинга ("not a bot").
+# Первые два проверены с сервера Bothost, остальные — резерв.
+INVIDIOUS_INSTANCES = [
+    "https://yt.chocolatemoo53.com",
+    "https://invidious.darkness.services",
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://invidious.materialio.us",
+    "https://invidious.private.coffee",
+    "https://yewtu.be",
+]
+
+_HTTP_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+)
+
+def _http_get_json(url: str, timeout: float = 8.0):
+    req = urllib.request.Request(url, headers={"User-Agent": _HTTP_UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+def _youtube_video_id(value: str) -> str | None:
+    """Достаёт 11-символьный ID видео из ссылки YouTube (youtu.be, watch, shorts, embed, live, music)."""
+    value = value.strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", value):
+        return value
+    m = re.search(
+        r"(?:youtu\.be/|youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|embed/|live/|v/))([A-Za-z0-9_-]{11})",
+        value,
+    )
+    return m.group(1) if m else None
+
+def _pick_invidious_audio(formats) -> list[str]:
+    """Ссылки на аудио: сначала mp4/AAC (лучше всего для FFmpeg), затем остальные; выше битрейт — первым."""
+    if not isinstance(formats, list):
+        return []
+    audio = [
+        f for f in formats
+        if isinstance(f, dict) and f.get("url") and str(f.get("type", "")).lower().startswith("audio")
+    ]
+    mp4 = [f for f in audio if "mp4" in str(f.get("type", "")).lower()]
+    other = [f for f in audio if f not in mp4]
+    def bitrate(f: dict) -> int:
+        try:
+            return int(f.get("bitrate") or 0)
+        except (TypeError, ValueError):
+            return 0
+    return [f["url"] for f in sorted(mp4, key=bitrate, reverse=True) + sorted(other, key=bitrate, reverse=True)]
+
+def _stream_url_ok(url: str, timeout: float = 6.0) -> bool:
+    """Быстрая проверка, что аудио-URL реально отдаёт байты с этого сервера."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": _HTTP_UA, "Range": "bytes=0-1023"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            chunk = resp.read(1024)
+            return resp.status in (200, 206) and len(chunk) > 0
+    except Exception:
+        return False
+
+def _invidious_track(data: dict, url: str, video_id: str) -> dict:
+    try:
+        duration = int(data.get("lengthSeconds") or 0)
+    except (TypeError, ValueError):
+        duration = 0
+    return {
+        "url": url,
+        "webpage_url": f"https://www.youtube.com/watch?v={video_id}",
+        "title": (data.get("title") or "").strip() or f"YouTube {video_id}",
+        "duration": duration,
+        "thumbnail": data.get("thumbnailUrl"),
+        "uploader": data.get("author"),
+        "extractor": "invidious",
+    }
+
+def _invidious_video(video_id: str, preferred_base: str | None = None) -> dict | None:
+    """Достаёт аудиопоток YouTube через публичные Invidious-инстансы."""
+    deadline = time.time() + 25.0
+    bases = list(INVIDIOUS_INSTANCES)
+    if preferred_base and preferred_base in bases:
+        bases.remove(preferred_base)
+        bases.insert(0, preferred_base)
+    fields = "title,lengthSeconds,author,adaptiveFormats,formatStreams,thumbnailUrl"
+    for base in bases:
+        if time.time() > deadline:
+            break
+        try:
+            data = _http_get_json(f"{base}/api/v1/videos/{video_id}?fields={fields}", timeout=8)
+        except Exception as exc:
+            print(f"[invidious] {base}: {type(exc).__name__}: {str(exc)[:120]}")
+            continue
+        if not isinstance(data, dict) or data.get("error"):
+            err = data.get("error") if isinstance(data, dict) else data
+            print(f"[invidious] {base}: {str(err)[:120]}")
+            continue
+        urls = _pick_invidious_audio(data.get("adaptiveFormats")) + _pick_invidious_audio(data.get("formatStreams"))
+        for url in urls[:3]:
+            if _stream_url_ok(url):
+                print(f"[invidious] {base}: аудио получено ({data.get('title', '')[:60]})")
+                return _invidious_track(data, url, video_id)
+        # Прямые ссылки не отдались с этого IP — пробуем проксирование через сам инстанс.
+        try:
+            proxied = _http_get_json(
+                f"{base}/api/v1/videos/{video_id}?local=true&fields={fields}", timeout=8
+            )
+            urls2 = _pick_invidious_audio(proxied.get("adaptiveFormats")) + _pick_invidious_audio(proxied.get("formatStreams"))
+            for url in urls2[:3]:
+                if _stream_url_ok(url):
+                    print(f"[invidious] {base} (local): аудио получено ({proxied.get('title', '')[:60]})")
+                    return _invidious_track(proxied, url, video_id)
+        except Exception as exc:
+            print(f"[invidious] {base} (local): {type(exc).__name__}: {str(exc)[:120]}")
+        print(f"[invidious] {base}: аудио-ссылки не отдались")
+    return None
+
+def _invidious_search(search_query: str) -> dict | None:
+    """Ищет видео на YouTube через Invidious и возвращает первый результат с рабочим аудиопотоком."""
+    q = urllib.parse.quote(search_query, safe="")
+    fields = "videoId,title,lengthSeconds,author"
+    deadline = time.time() + 25.0
+    for base in INVIDIOUS_INSTANCES:
+        if time.time() > deadline:
+            break
+        try:
+            items = _http_get_json(f"{base}/api/v1/search?q={q}&type=video&fields={fields}", timeout=8)
+        except Exception as exc:
+            print(f"[invidious-search] {base}: {type(exc).__name__}: {str(exc)[:120]}")
+            continue
+        if not isinstance(items, list):
+            continue
+        for item in items[:3]:
+            vid = item.get("videoId") if isinstance(item, dict) else None
+            if not vid:
+                continue
+            track = _invidious_video(vid, preferred_base=base)
+            if track is not None:
+                return track
+    return None
+
+def _extract_youtube_via_invidious(query: str) -> dict | None:
+    q = query.strip()
+    if q.startswith("ytsearch"):
+        text = re.sub(r"^ytsearch\d*:", "", q).strip()
+        return _invidious_search(text) if text else None
+    video_id = _youtube_video_id(q)
+    if video_id:
+        return _invidious_video(video_id)
+    return None
+
 def _extract_youtube(query: str) -> dict:
-    """Извлекает YouTube-данные; при блокировке 'not a bot' перебирает альтернативные player_client."""
+    """Извлекает YouTube-данные: yt-dlp (с cookies) → Invidious → альтернативные player_client."""
+    last_exc: Exception
     try:
         return _extract_from_extractor(ytdl, query)
     except Exception as exc:
-        msg = str(exc).lower()
-        if "not a bot" not in msg and "sign in" not in msg:
-            raise
-        last_exc: Exception = exc
-        for client in YOUTUBE_ALT_CLIENTS:
-            opts = _yt_dlp_base_options()
-            opts["default_search"] = "ytsearch"
-            opts["extractor_args"] = {"youtube": {"player_client": [client]}}
-            try:
-                return _extract_from_extractor(yt_dlp.YoutubeDL(opts), query)
-            except Exception as exc2:
-                last_exc = exc2
-                continue
-        raise last_exc
+        last_exc = exc
+    # Резерв: публичные Invidious-инстансы (работают, когда YouTube блокирует IP хостинга).
+    inv = _extract_youtube_via_invidious(query)
+    if inv is not None:
+        print(f"[youtube] yt-dlp не сработал, играем через Invidious: {str(inv.get('title', ''))[:70]}")
+        return inv
+    for client in YOUTUBE_ALT_CLIENTS:
+        opts = _yt_dlp_base_options()
+        opts["default_search"] = "ytsearch"
+        opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+        try:
+            return _extract_from_extractor(yt_dlp.YoutubeDL(opts), query)
+        except Exception as exc2:
+            last_exc = exc2
+            continue
+    raise last_exc
+
+def _is_preview_url(url: str) -> bool:
+    """SoundCloud-превью (30 сек, DRM) нельзя играть как полноценный трек."""
+    return "cf-preview-media.sndcdn.com" in url or "/preview/" in url
+
+def _clean_search_text(text: str) -> str:
+    """Убирает ссылки, хэштеги, эмодзи и лишнюю пунктуацию из поискового запроса."""
+    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"#[\w\u0400-\u04FF]+", " ", text)
+    text = re.sub(r"[^\w\s\-'&+.,!?()/]", " ", text, flags=re.UNICODE)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip(" -–—|")
+
+def _search_query_variants(*texts: str, limit: int = 4) -> list[str]:
+    """Варианты запроса: как есть, без хэштегов, без скобок, без префикса «Артист - », первые слова."""
+    out: list[str] = []
+    seen: set[str] = set()
+    def add(value: str) -> None:
+        value = re.sub(r"\s+", " ", value).strip(" -–—|")
+        key = value.lower()
+        if len(value) >= 2 and key not in seen:
+            seen.add(key)
+            out.append(value)
+    for text in texts:
+        if not text:
+            continue
+        add(text)
+        cleaned = _clean_search_text(text)
+        add(cleaned)
+        add(re.sub(r"[\(\[][^\)\]]*[\)\]]", " ", cleaned))
+        if " - " in cleaned:
+            add(cleaned.split(" - ", 1)[1])
+        words = cleaned.split()
+        if len(words) > 6:
+            add(" ".join(words[:6]))
+    return out[:limit]
+
+def _url_fallback_queries(url: str) -> list[str]:
+    meta = _lookup_oembed(url)
+    texts: list[str] = []
+    if meta:
+        title, author = meta
+        texts.append(title)
+        if " - " in title:
+            texts.append(title.split(" - ", 1)[1])
+        if author:
+            texts.append(f"{title} {author}")
+    texts.append(_search_text_from_url(url))
+    return _search_query_variants(*texts, limit=6)
+
+_STOP_WORDS = {"feat", "ft", "prod", "the", "and", "official", "video", "audio", "lyrics", "lyric", "music", "clip"}
+
+def _entry_matches_query(title: str, query: str) -> bool:
+    """Проверяет, что результат SoundCloud действительно похож на запрошенный трек."""
+    tokens = [t.lower() for t in re.findall(r"\w+", _clean_search_text(query), flags=re.UNICODE)]
+    tokens = [t for t in tokens if len(t) >= 2 and t not in _STOP_WORDS]
+    if not tokens:
+        return True
+    low = (title or "").lower()
+    matched = [t for t in tokens if t in low]
+    if not matched:
+        return False
+    longest = max(tokens, key=len)
+    if len(longest) >= 4 and longest not in low:
+        return False
+    return len(matched) / len(tokens) >= 0.5
+
+def _extract_soundcloud_search(search_query: str, require_match: bool = False) -> dict | None:
+    """Ищет на SoundCloud до 8 треков и возвращает первый полноценный (не DRM-превью)."""
+    data = sc_search_ytdl.extract_info(f"scsearch8:{search_query}", download=False)
+    if not isinstance(data, dict):
+        return None
+    entries = list(data.get("entries") or [])
+    if not entries and data.get("url"):
+        entries = [data]
+    for entry in entries:
+        if not entry:
+            continue
+        stream = str(entry.get("url") or "")
+        if not stream or _is_preview_url(stream):
+            continue
+        if require_match and not _entry_matches_query(str(entry.get("title") or ""), search_query):
+            continue
+        return entry
+    return None
 
 def _extract_soundcloud_fallback(query: str, search_query: str) -> dict | None:
-    sc_q = _lookup_yt_title_fallback(query) or re.sub(r"^(ytsearch|scsearch):", "", search_query).strip()
-    if not sc_q:
-        return None
-    try:
-        return _extract_from_extractor(sc_ytdl, f"scsearch:{sc_q}")
-    except Exception:
-        return None
+    meta = _lookup_oembed(query) if query.startswith(("http://", "https://")) else None
+    texts: list[str] = []
+    if meta:
+        texts.append(meta[0])
+        if meta[1]:
+            texts.append(f"{meta[0]} {meta[1]}")
+    texts.append(re.sub(r"^(ytsearch|scsearch):", "", search_query).strip())
+    for candidate in _search_query_variants(*texts):
+        try:
+            entry = _extract_soundcloud_search(candidate, require_match=bool(meta))
+        except Exception:
+            continue
+        if entry is not None:
+            return entry
+    return None
 
 def _search_text_from_url(url: str) -> str:
     """Пытается получить читаемое название из URL для резервного поиска."""
@@ -831,68 +1091,81 @@ def _search_text_from_url(url: str) -> str:
 async def fetch_track(query: str, requested_by: str, loop: asyncio.AbstractEventLoop) -> Track:
     resolved = await loop.run_in_executor(None, lambda: resolve_spotify_query(query))
     is_url = resolved.startswith(("http://", "https://"))
-
     data = None
     original_error: Exception | None = None
+    source = ""
 
-    # Прямые ссылки SoundCloud обрабатываем самим SoundCloud extractor.
-    if is_url and ("soundcloud.com" in resolved or "snd.sc" in resolved):
-        data = await loop.run_in_executor(None, lambda: _extract_from_extractor(sc_ytdl, resolved))
-
-    # Обычный поиск: сначала YouTube, затем SoundCloud как резервный источник.
-    elif not is_url and not resolved.startswith(("ytsearch:", "scsearch:")):
+    async def attempt(label: str, fn) -> dict | None:
+        nonlocal original_error
         try:
-            data = await loop.run_in_executor(
-                None, lambda: _extract_youtube(f"ytsearch:{resolved}")
-            )
+            result = await loop.run_in_executor(None, fn)
         except Exception as exc:
-            original_error = exc
+            if original_error is None:
+                original_error = exc
+            first_line = str(exc).splitlines()[0] if str(exc) else repr(exc)
+            print(f"[fetch] {label} не сработал: {first_line[:220]}")
+            return None
+        if isinstance(result, dict) and result.get("url"):
+            return result
+        return None
+
+    # 1) Прямая ссылка: SoundCloud или всё остальное (YouTube и т.п.).
+    if is_url and ("soundcloud.com" in resolved or "snd.sc" in resolved):
+        data = await attempt("soundcloud:url", lambda: _extract_from_extractor(sc_ytdl, resolved))
+        source = "SoundCloud (ссылка)"
+        if data is not None and _is_preview_url(str(data.get("url") or "")):
+            print("[fetch] SoundCloud вернул только 30-сек превью — ищем полную версию")
+            data = None
+    elif is_url:
+        data = await attempt("url", lambda: _extract_youtube(resolved))
+        source = "ссылка"
+
+    # 2) Текстовый поиск: сначала YouTube (с cookies/обходными клиентами), затем SoundCloud.
+    elif resolved.startswith("scsearch:"):
+        data = await attempt("scsearch", lambda: _extract_soundcloud_search(re.sub(r"^scsearch:", "", resolved)))
+        source = "SoundCloud"
+    elif resolved.startswith("ytsearch:"):
+        data = await attempt("ytsearch", lambda: _extract_youtube(resolved))
+        source = "YouTube"
         if data is None:
-            try:
-                data = await loop.run_in_executor(
-                    None, lambda: _extract_from_extractor(sc_ytdl, f"scsearch:{resolved}")
-                )
-            except Exception as exc:
-                original_error = original_error or exc
-
-    # Ссылки YouTube остаются поддерживаемыми; если YouTube отклонит запрос,
-    # ниже будет выполнен поиск этого трека в SoundCloud.
+            data = await attempt("scsearch", lambda: _extract_soundcloud_search(re.sub(r"^ytsearch:", "", resolved)))
+            source = "SoundCloud"
     else:
-        if resolved.startswith("scsearch:"):
-            data = await loop.run_in_executor(None, lambda: _extract_from_extractor(sc_ytdl, resolved))
-        else:
-            data = await loop.run_in_executor(None, lambda: _extract_youtube(resolved))
+        data = await attempt("ytsearch", lambda: _extract_youtube(f"ytsearch:{resolved}"))
+        source = "YouTube"
+        if data is None:
+            data = await attempt("scsearch", lambda: _extract_soundcloud_search(resolved))
+            source = "SoundCloud"
 
-    # Ссылки на любой сайт, который не умеет yt-dlp: пробуем поиск по названию трека.
-    if data is None and is_url and not resolved.startswith(("scsearch:", "ytsearch:")):
-        fallback_query = _lookup_title_fallback(resolved) or _search_text_from_url(resolved)
-        if fallback_query:
-            try:
-                data = await loop.run_in_executor(None, lambda: _extract_youtube(f"ytsearch:{fallback_query}"))
-            except Exception as exc:
-                original_error = original_error or exc
-            if data is None:
-                try:
-                    data = await loop.run_in_executor(
-                        None, lambda: _extract_from_extractor(sc_ytdl, f"scsearch:{fallback_query}")
-                    )
-                except Exception as exc:
-                    original_error = original_error or exc
+    # 3) Резерв для ссылок: ищем по названию (oEmbed) на SoundCloud, затем на YouTube.
+    if data is None and is_url:
+        for candidate in _url_fallback_queries(resolved)[:6]:
+            data = await attempt(
+                f"scsearch:{candidate[:50]}",
+                lambda c=candidate: _extract_soundcloud_search(c, require_match=True),
+            )
+            if data is not None:
+                source = "SoundCloud (по названию)"
+                break
+        if data is None:
+            title = _lookup_title_fallback(resolved)
+            if title:
+                data = await attempt("ytsearch:title", lambda: _extract_youtube(f"ytsearch:{title}"))
+                if data is not None:
+                    source = "YouTube (по названию)"
 
-    if data is None and (is_url or resolved.startswith("ytsearch:")):
-        fallback_query = _lookup_title_fallback(resolved) if is_url else re.sub(
-            r"^ytsearch:", "", resolved
-        ).strip()
-        fallback_query = fallback_query or (_search_text_from_url(resolved) if is_url else "")
-        if fallback_query:
-            try:
-                data = await loop.run_in_executor(
-                    None, lambda: _extract_from_extractor(sc_ytdl, f"scsearch:{fallback_query}")
-                )
-            except Exception as exc:
-                original_error = original_error or exc
+    # 4) Резерв для текстовых запросов, если и YouTube, и SoundCloud не нашли с первого раза.
+    if data is None and not is_url:
+        raw_text = re.sub(r"^(ytsearch|scsearch):", "", resolved).strip()
+        for candidate in _search_query_variants(raw_text)[:3]:
+            if candidate.lower() == raw_text.lower():
+                continue
+            data = await attempt(f"scsearch:{candidate[:50]}", lambda c=candidate: _extract_soundcloud_search(c))
+            if data is not None:
+                source = "SoundCloud (по названию)"
+                break
 
-    # Прямые аудиофайлы можно передать FFmpeg без извлечения через yt-dlp.
+    # 5) Прямые аудиофайлы можно передать FFmpeg без извлечения через yt-dlp.
     if data is None and is_url and re.search(
         r"\.(mp3|m4a|aac|ogg|opus|wav|flac|mp4|webm)(?:$|[?#])", resolved, re.I
     ):
@@ -901,6 +1174,7 @@ async def fetch_track(query: str, requested_by: str, loop: asyncio.AbstractEvent
             "webpage_url": resolved,
             "title": Path(urllib.parse.urlsplit(resolved).path).name or "Прямой аудиопоток",
         }
+        source = "прямой файл"
 
     if data is None:
         if original_error:
@@ -914,6 +1188,7 @@ async def fetch_track(query: str, requested_by: str, loop: asyncio.AbstractEvent
     stream_url = data.get("url")
     if not stream_url:
         raise RuntimeError("Источник не вернул прямую ссылку на аудиопоток.")
+    print(f"[fetch] Источник: {source or 'неизвестно'} | {str(data.get('title') or query)[:80]}")
 
     raw_dur = data.get("duration")
     dur_sec = int(raw_dur) if isinstance(raw_dur, (int, float)) and raw_dur > 0 else None
